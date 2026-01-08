@@ -16,6 +16,7 @@ type MaplibreInterpolateHeatmapLayerOptions = {
   valueToColor?: string;
   valueToColor4?: string;
   textureCoverSameAreaAsROI?: boolean;
+  spread?: number;
 };
 
 const isWebGL2 = (
@@ -33,6 +34,7 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
   aoi?: { lat: number; lon: number }[];
   valueToColor?: string;
   valueToColor4?: string;
+  spread: number;
   textureCoverSameAreaAsROI: boolean;
   mapRef?: maplibregl.Map;
   points: number[][] = [];
@@ -62,6 +64,7 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
   uScreenSizeDraw: WebGLUniformLocation | null = null;
   uUi: WebGLUniformLocation | null = null;
   uXi: WebGLUniformLocation | null = null;
+  uSpread: WebGLUniformLocation | null = null;
 
   constructor(options: MaplibreInterpolateHeatmapLayerOptions) {
     this.id = options.id || '';
@@ -87,6 +90,7 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
     this.framebufferFactor = options.framebufferFactor || 0.3;
     // Having a framebufferFactor < 1 and a texture that don't cover the entire map results in visual artifacts, so we prevent this situation
     this.textureCoverSameAreaAsROI = this.framebufferFactor === 1;
+    this.spread = options.spread || -1;
     this.data = options.data || [];
   }
 
@@ -102,7 +106,14 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
       if (rawPoint.val > maxValue) {
         maxValue = rawPoint.val;
       }
-      return [mercatorCoordinates.x, mercatorCoordinates.y, rawPoint.val];
+      return [
+        mercatorCoordinates.x,
+        mercatorCoordinates.y,
+        rawPoint.val,
+        this.spread > 0
+          ? mercatorCoordinates.meterInMercatorCoordinateUnits() * this.spread
+          : -1,
+      ];
     });
     minValue = minValue < this.minValue ? minValue : this.minValue;
     maxValue = maxValue > this.maxValue ? maxValue : this.maxValue;
@@ -147,18 +158,24 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
                   vec4 data = texture2D(u_ComputationTexture, vec2(gl_FragCoord.x/u_ScreenSize.x, gl_FragCoord.y/u_ScreenSize.y));
                   float u = data.x/data.y;
                   u += u_Opacity*0.00000001; // force WebGL to use u_Opacity. This might not be the case depending on valueToColor4
-                  gl_FragColor = valueToColor4(u, u_Opacity);
+                  vec4 outputColor = valueToColor4(u, clamp(data.w, 0.0, 1.0));
+                  outputColor.w = outputColor.w * u_Opacity;
+                  gl_FragColor = outputColor;
               }
           `;
     const computationVertexSource = `
               precision highp float;
               uniform mat4 u_Matrix;
               uniform vec2 xi;
+              uniform float spread;
               varying vec2 xiNormalized;
+              varying vec2 xiOffsetNormalized;
               attribute vec2 a_Position;
               void main() {
                   vec4 xiProjected = u_Matrix * vec4(xi, 0.0, 1.0);
                   xiNormalized = vec2(xiProjected.x / xiProjected.w, xiProjected.y / xiProjected.w);
+                  vec4 ixOffsetProjected = u_Matrix * vec4(xi.x, xi.y + spread, 0.0, 1.0);
+                  xiOffsetNormalized = vec2(ixOffsetProjected.x / ixOffsetProjected.w, ixOffsetProjected.y / ixOffsetProjected.w);
                   gl_Position = u_Matrix * vec4(a_Position, 0.0, 1.0);
               }
           `;
@@ -166,14 +183,21 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
               precision highp float;
               uniform float ui;
               varying vec2 xiNormalized;
+              varying vec2 xiOffsetNormalized;
               uniform float p;
               uniform vec2 u_FramebufferSize;
+              uniform float spread;
+              varying float radius;
               void main() {
-                  vec2 x = vec2(gl_FragCoord.x/u_FramebufferSize.x, gl_FragCoord.y/u_FramebufferSize.y);
-                  vec2 xi = vec2((xiNormalized.x + 1.)/2., (xiNormalized.y + 1.)/2.);
-                  float dist = distance(x, xi);
+                  vec2 xiProjected = vec2((xiNormalized.x + 1.)/2., (xiNormalized.y + 1.)/2.);
+                  vec2 xiOffsetProjected = vec2((xiOffsetNormalized.x + 1.)/2., (xiOffsetNormalized.y + 1.)/2.);
+                  float pixelDist = distance(gl_FragCoord.xy, xiProjected * u_FramebufferSize);
+                  float pixelRadius = distance(xiProjected * u_FramebufferSize, xiOffsetProjected * u_FramebufferSize);
+                  float dist = pixelDist / min(u_FramebufferSize.x, u_FramebufferSize.y);
                   float wi = 1.0/pow(dist, p);
-                  gl_FragColor = vec4(ui*wi, wi, 0.0, 1.0);
+                  float opacity = 1.0 - smoothstep(0.0, 1.0, pixelDist / pixelRadius);
+                  // float opacity = 1.0 - clamp(pixelDist / pixelRadius, 0.0, 1.0);
+                  gl_FragColor = vec4(ui*wi, wi, 0.0, spread > 0.0 ? opacity : 1.0);
               }
           `;
     const computationVertexShader = createVertexShader(
@@ -206,6 +230,7 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
     this.uUi = gl.getUniformLocation(this.computationProgram, 'ui');
     this.uXi = gl.getUniformLocation(this.computationProgram, 'xi');
     this.uP = gl.getUniformLocation(this.computationProgram, 'p');
+    this.uSpread = gl.getUniformLocation(this.computationProgram, 'spread');
     this.uFramebufferSize = gl.getUniformLocation(
       this.computationProgram,
       'u_FramebufferSize',
@@ -381,8 +406,8 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
     gl.disable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
     gl.blendEquation(gl.FUNC_ADD);
-    gl.blendFunc(gl.ONE, gl.ONE);
-    gl.clearColor(0.0, 0.0, 0.0, 1.0);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.clearColor(0.0, 0.0, 0.0, 0.0);
     gl.useProgram(this.computationProgram);
     gl.uniformMatrix4fv(this.uMatrixComputation, false, matrix);
     gl.uniform1f(this.uP, this.p);
@@ -400,6 +425,7 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
       if (!point) throw new Error(`error: point not found at index: ${i}`);
       gl.uniform1f(this.uUi, point[2]);
       gl.uniform2f(this.uXi, point[0], point[1]);
+      gl.uniform1f(this.uSpread, point[3]);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.computationVerticesBuffer);
       gl.enableVertexAttribArray(this.aPositionComputation);
       gl.vertexAttribPointer(

@@ -121,6 +121,8 @@ The `new MapboxInterpolateHeatmapLayer()` function has the following parameters:
 
 - `maxValue` same, but for the red color. Default value: `-Infinity`.
 
+- `spread`: optional distance (in meters) that will cause the heatmap to spread and fade out around the data points instead of covering the entire area of interest. A value below zero will disable spread mode. Default value: `-1`.
+
 - `framebufferFactor`: number between 0 and 1. In short, if the framebuffer factor is around 0, the computation will be faster but less accurate. Take a look at the technical explanation part if you want to know what exactly this parameter is. Default value: `0.3`.
 
 - `p`: a factor affecting the computation of the color. A high value makes the color uniform around each point. Once again, take a look at the technical explanation part if you want to know more. Default value: `3`.
