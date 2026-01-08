@@ -25,7 +25,6 @@ const isWebGL2 = (
 
 class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
   id: string;
-  data: { lat: number; lon: number; val: number }[];
   framebufferFactor: number;
   maxValue: number;
   minValue: number;
@@ -35,6 +34,7 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
   valueToColor?: string;
   valueToColor4?: string;
   textureCoverSameAreaAsROI: boolean;
+  mapRef?: maplibregl.Map;
   points: number[][] = [];
   // Custom Props
   aPositionComputation?: number;
@@ -65,7 +65,6 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
 
   constructor(options: MaplibreInterpolateHeatmapLayerOptions) {
     this.id = options.id || '';
-    this.data = options.data || [];
     this.aoi = options.aoi || [];
     this.valueToColor =
       options.valueToColor ||
@@ -88,6 +87,30 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
     this.framebufferFactor = options.framebufferFactor || 0.3;
     // Having a framebufferFactor < 1 and a texture that don't cover the entire map results in visual artifacts, so we prevent this situation
     this.textureCoverSameAreaAsROI = this.framebufferFactor === 1;
+    this.data = options.data || [];
+  }
+
+  set data(value: { lat: number; lon: number; val: number }[]) {
+    let minValue = Infinity;
+    let maxValue = -Infinity;
+    const points = value.map((rawPoint) => {
+      const mercatorCoordinates =
+        maplibregl.MercatorCoordinate.fromLngLat(rawPoint);
+      if (rawPoint.val < minValue) {
+        minValue = rawPoint.val;
+      }
+      if (rawPoint.val > maxValue) {
+        maxValue = rawPoint.val;
+      }
+      return [mercatorCoordinates.x, mercatorCoordinates.y, rawPoint.val];
+    });
+    minValue = minValue < this.minValue ? minValue : this.minValue;
+    maxValue = maxValue > this.maxValue ? maxValue : this.maxValue;
+    points.forEach((point) => {
+      point[2] = (point[2] - minValue) / (maxValue - minValue);
+    });
+    this.points = points;
+    this.mapRef?.triggerRepaint();
   }
 
   onAdd(
@@ -103,6 +126,7 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
     ) {
       throw 'WebGL extension not supported';
     }
+    this.mapRef = map;
     this.canvas = map.getCanvas();
     const vertexSource = `
               precision highp float;
@@ -300,29 +324,6 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
     );
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this.points = [];
-    let minValue = Infinity;
-    let maxValue = -Infinity;
-    this.data.forEach((rawPoint) => {
-      const mercatorCoordinates =
-        maplibregl.MercatorCoordinate.fromLngLat(rawPoint);
-      this.points.push([
-        mercatorCoordinates.x,
-        mercatorCoordinates.y,
-        rawPoint.val,
-      ]);
-      if (rawPoint.val < minValue) {
-        minValue = rawPoint.val;
-      }
-      if (rawPoint.val > maxValue) {
-        maxValue = rawPoint.val;
-      }
-    });
-    minValue = minValue < this.minValue ? minValue : this.minValue;
-    maxValue = maxValue > this.maxValue ? maxValue : this.maxValue;
-    this.points.forEach((point) => {
-      point[2] = (point[2] - minValue) / (maxValue - minValue);
-    });
     this.resizeFramebuffer = () => {
       if (!this.canvas || !this.canvas.width || !this.canvas.height)
         throw new Error('error: required canvas `width` & `height`');
@@ -359,6 +360,7 @@ class MaplibreInterpolateHeatmapLayer implements CustomLayerInterface {
     gl.deleteBuffer(this.computationVerticesBuffer);
     gl.deleteBuffer(this.indicesBuffer);
     gl.deleteFramebuffer(this.computationFramebuffer);
+    this.mapRef = undefined;
   }
   prerender(
     gl: WebGLRenderingContext | WebGL2RenderingContext,
